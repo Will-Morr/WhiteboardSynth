@@ -1,0 +1,6 @@
+.venv/
+.runtime/
+__pycache__/
+.pytest_cache/
+.whiteboard-corners.json
+logs/

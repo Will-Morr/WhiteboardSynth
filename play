@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+project=$PWD
+
+action=start
+prefix=()
+if [[ ${1:-} == --demo ]]; then
+    prefix=(--demo)
+    shift
+fi
+case ${1:-} in
+    start|stop|status|restart)
+        action=$1
+        shift
+        ;;
+    --stop|--status|--restart)
+        action=${1#--}
+        shift
+        ;;
+esac
+set -- "${prefix[@]}" "$@"
+
+mode=live
+for argument in "$@"; do
+    case "$argument" in
+        --demo) mode=demo ;;
+        -h|--help)
+            cat <<'HELP'
+Usage
+  ./play [start] [options]          Launch in the background
+  ./play stop [--demo]              Stop camera or demo
+  ./play status [--demo]            Show camera or demo status
+  ./play restart [options]          Stop and launch with the given options
+
+Logs are appended to .runtime/live.log or .runtime/demo.log.
+Camera and demo run separately. Use --demo for demo controls.
+HELP
+            exec .venv/bin/python -u live.py --help
+            ;;
+    esac
+done
+
+unit=whiteboard-synth-${mode}.service
+log=$project/.runtime/${mode}.log
+case "$action" in
+    status)
+        printf 'Log: %s\n' "$log"
+        exec systemctl --user --no-pager status "$unit"
+        ;;
+    stop|restart)
+        if [[ $action == restart && $mode == live ]] && systemctl --user is-active --quiet "$unit"; then
+            set -- "$@" --resume-percussion
+        fi
+        if [[ $(systemctl --user show --property=LoadState --value "$unit") != not-found ]]; then
+            systemctl --user stop "$unit"
+        fi
+        if [[ $action == stop ]]; then
+            printf 'Stopped %s.\n' "$unit"
+            exit 0
+        fi
+        ;;
+esac
+
+state=$(systemctl --user show --property=ActiveState --value "$unit")
+case "$state" in
+    active|activating|reloading|deactivating)
+        printf '%s is %s. Log: %s\n' "$unit" "$state" "$log"
+        exit 0
+        ;;
+esac
+
+if [[ ! -x .venv/bin/python ]]; then
+    printf 'Run ./setup.sh to install the Python environment first.\n' >&2
+    exit 1
+fi
+mkdir -p "$project/.runtime"
+
+# A user service otherwise gets the manager's environment, which may point at
+# another graphical session or lack T3's current chat and CLI.
+environment=()
+for name in DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_RUNTIME_DIR XDG_SESSION_TYPE \
+    DBUS_SESSION_BUS_ADDRESS PATH T3CODE_THREAD_ID T3CODE_CLI_PATH \
+    T3CODE_DESKTOP_HOST_SCOPE LANG LC_ALL LC_CTYPE QT_QPA_PLATFORM \
+    LD_LIBRARY_PATH PYLON_ROOT GENICAM_GENTL64_PATH SC_JACK_DEFAULT_OUTPUTS \
+    SC_PLUGIN_PATH SC_SYNTHDEF_PATH PIPEWIRE_PROPS PIPEWIRE_REMOTE JACK_DEFAULT_SERVER; do
+    if [[ -v $name ]]; then
+        environment+=("--setenv=$name=${!name}")
+    fi
+done
+
+printf '\n--- %s ---\n' "$(date --iso-8601=seconds)" >> "$log"
+systemd-run --user --quiet --collect --service-type=exec --expand-environment=no \
+    --unit="$unit" --description="Whiteboard Synth ($mode)" \
+    --working-directory="$project" \
+    --property=KillSignal=SIGINT --property=KillMode=mixed --property=TimeoutStopSec=25s \
+    --property="StandardOutput=append:$log" --property=StandardError=inherit \
+    "${environment[@]}" -- "$project/.venv/bin/python" -u "$project/live.py" "$@"
+printf 'Started %s. Log: %s\n' "$unit" "$log"
